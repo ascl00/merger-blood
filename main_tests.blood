@@ -1,0 +1,548 @@
+namespace merger
+
+priv fn write_text(path: str, text: str) 
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn open_text(path: str) -> SourceFile
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    SourceFile.open_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn expect_lines(path: str, total: u64, expected: [str])
+    needs { std.sys.Fs, std.r#test.Asserts }
+    fails { std.sys.IoError, std.io.TooLong }
+{
+    let file: SourceFile = SourceFile.open_os(std.path.OsPath.from_str(path))?
+    defer SourceFile.close(move file)
+    assert file.total_lines == total
+    for expected_line in expected {
+        match SourceFile.read_next_line(mut file)? {
+            .Some(line) => {
+                let expected_bytes: [u8] = expected_line
+                assert std.bytes.eq(line.view_of(), expected_bytes)
+            },
+            .None => assert false,
+        }
+    }
+    assert SourceFile.read_next_line(mut file)? is .None
+}
+
+priv fn merge_with_sink(mut files: Vec<SourceFile>)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.io.TooLong, MergeError }
+{
+    provide { StdoutMergeSink } {
+        merge_files(mut files)?
+    }
+}
+
+priv fn numbered(prefix: str, count: u64) -> str {
+    let out: str = ""
+    for i in 0..count {
+        out.push(prefix)
+        out.push_u64(i)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn ordered_numeric_lines(output: str, prefix: u8, expected: u64) -> bool
+    fails { std.Malformed, std.Overflow }
+{
+    let lines: Vec<str> = output.lines()
+    let last: u64 = 0
+    let seen: u64 = 0
+    for line in lines {
+        if line.len() >= 2 && line.byte(0) == prefix {
+            let value: u64 = std.num.parse_u64(line[1..])?
+            if seen > 0 && value <= last { return false }
+            last = value
+            seen += 1
+        }
+    }
+    seen == expected
+}
+
+priv fn buckets_proportional(
+    output: str,
+    prefixes: [str],
+    totals: [u64],
+    bucket_count: u64,
+    tolerance: f64,
+) -> bool {
+    let lines: Vec<str> = output.lines()
+    let total: u64 = lines.len()
+    if total == 0 { return true }
+    if bucket_count == 0 || bucket_count > 10 || prefixes.len() != totals.len() || totals.len() > 4 {
+        return false
+    }
+
+    let lo: [u64; 10] = [0; 10]
+    let hi: [u64; 10] = [0; 10]
+    for bucket in 0..bucket_count {
+        lo[bucket] = (bucket * total + bucket_count / 2) / bucket_count
+        hi[bucket] = ((bucket + 1) * total + bucket_count / 2) / bucket_count
+    }
+
+    let counts: [u64; 40] = [0; 40]
+    let bucket: u64 = 0
+    for i in 0..total {
+        while bucket + 1 < bucket_count && i >= hi[bucket] { bucket += 1 }
+        for k in 0..totals.len() {
+            if lines[i].starts_with(prefixes[k]) {
+                counts[bucket * 4 + k] += 1
+            }
+        }
+    }
+
+    for bucket in 0..bucket_count {
+        let bucket_len: f64 = (hi[bucket] - lo[bucket]).to_f64()
+        for k in 0..totals.len() {
+            let expected: f64 = bucket_len * totals[k].to_f64() / total.to_f64()
+            let actual: f64 = counts[bucket * 4 + k].to_f64()
+            if (actual - expected).abs() > tolerance { return false }
+        }
+    }
+    true
+}
+
+priv fn merge_paths(paths: [str]) -> str
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.sys.IoError, std.io.TooLong, MergeError, std.Malformed }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+    defer close_files(move files)
+    for path in paths {
+        files.push_linear(open_text(path)?)
+    }
+    merge_with_sink(mut files)?
+    std.sys.Stdio.Capture.stdout_text()?
+}
+
+priv fn merge_paths_bytes(paths: [str]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Stdio.CaptureControl }
+    fails { std.sys.IoError, std.io.TooLong, MergeError }
+{
+    std.sys.Stdio.Capture.clear_stdout()
+    let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+    defer close_files(move files)
+    for path in paths {
+        files.push_linear(open_text(path)?)
+    }
+    merge_with_sink(mut files)?
+    std.sys.Stdio.Capture.stdout_bytes()
+}
+
+priv service BufferSinkControl {
+    fn output() -> Vec<u8>;
+}
+
+priv layer BufferMergeSink: MergeSink, BufferSinkControl {
+    let buffer: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> =
+        std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<std.bytes.Bytes, ()>(buffer, |mut out: std.bytes.Bytes| {
+            out.push_bytes(bytes)
+        })
+    }
+
+    fn flush() fails { std.sys.IoError } {}
+
+    fn output() -> Vec<u8> {
+        std.sync.Shared.with_mutex<std.bytes.Bytes, Vec<u8>>(buffer, |mut out: std.bytes.Bytes| {
+            out.view_of().to_vec()
+        })
+    }
+}
+
+test "merge works with an in-memory sink" {
+    provide { std.sys.MemFs, BufferMergeSink } {
+        write_text("/a.txt", "a\n")?
+        let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+        defer close_files(move files)
+        files.push_linear(open_text("/a.txt")?)
+        merge_files(mut files)?
+        let output: Vec<u8> = BufferSinkControl.output()
+        assert std.bytes.eq(output.view_of(), "a\n")
+    }
+}
+
+priv layer ReplaceOnFirstReadFs: std.sys.Fs needs { std.sys.Fs } {
+    let opened: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    let replaced: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+
+    fn open_mode_os(
+        path: std.path.OsPath,
+        how: std.sys.OpenHow,
+        mode: u32,
+    ) -> std.os.Fd fails { std.sys.IoError } {
+        if how is std.sys.OpenHow.ReadNonBlock {
+            if opened.load(std.sync.Ordering.Relaxed) { fail std.sys.io(std.sys.IoKind.Denied, "reopen") }
+            opened.store(true, std.sync.Ordering.Relaxed)
+        }
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+
+    fn read_at(
+        fd: std.os.Fd,
+        at: u64,
+        len: u64,
+        mut into: std.bytes.Bytes,
+    ) -> u64 fails { std.sys.IoError } {
+        let got: u64 = std.sys.Fs.read_at(fd, at, len, mut into)?
+        if !replaced.load(std.sync.Ordering.Relaxed) {
+            replaced.store(true, std.sync.Ordering.Relaxed)
+            std.sys.Fs.write_os(
+                std.path.OsPath.from_str("/other.txt"),
+                std.bytes.of_str("new\n"),
+            )?
+            std.sys.Fs.rename_os(
+                std.path.OsPath.from_str("/other.txt"),
+                std.path.OsPath.from_str("/replace.txt"),
+            )?
+        }
+        got
+    }
+    ..
+}
+
+test "input is counted and merged through one descriptor" {
+    provide { std.sys.MemFs, ReplaceOnFirstReadFs, std.sys.Stdio.Capture } {
+        write_text("/replace.txt", "old\n")?
+        write_text("/other.txt", "new\n")?
+        let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+        defer close_files(move files)
+        files.push_linear(SourceFile.open_os(std.path.OsPath.from_str("/replace.txt"))?)
+        merge_with_sink(mut files)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "old\n"
+    }
+}
+
+test "SourceFile directly counts and reads all line-ending cases" {
+    provide { std.sys.MemFs } {
+        write_text("/plain.txt", "a\nb\n")?
+        expect_lines("/plain.txt", 2, ["a", "b"])?
+        write_text("/empty-mid.txt", "a\n\nb\n")?
+        expect_lines("/empty-mid.txt", 3, ["a", "", "b"])?
+        write_text("/all-empty.txt", "\n\n\n")?
+        expect_lines("/all-empty.txt", 3, ["", "", ""])?
+        write_text("/trailing-empty.txt", "a\n\n")?
+        expect_lines("/trailing-empty.txt", 2, ["a", ""])?
+        write_text("/empty.txt", "")?
+        expect_lines("/empty.txt", 0, [])?
+        write_text("/no-final-nl.txt", "a\nb")?
+        expect_lines("/no-final-nl.txt", 2, ["a", "b"])?
+        write_text("/single.txt", "a")?
+        expect_lines("/single.txt", 1, ["a"])?
+        write_text("/crlf.txt", "x\r\ny\r\n")?
+        expect_lines("/crlf.txt", 2, ["x", "y"])?
+        write_text("/double-cr.txt", "a\r\r\nb\r\n")?
+        expect_lines("/double-cr.txt", 2, ["a\r", "b"])?
+        write_text("/final-cr.txt", "a\r")?
+        expect_lines("/final-cr.txt", 1, ["a"])?
+    }
+}
+
+test "single file preserves plain lines" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/plain.txt", "x\ny\nz\n")?
+        assert merge_paths(["/plain.txt"])? == "x\ny\nz\n"
+    }
+}
+
+test "empty lines in the middle and at the end are preserved" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/empty-mid.txt", "a\n\nb\n")?
+        assert merge_paths(["/empty-mid.txt"])? == "a\n\nb\n"
+        write_text("/all-empty.txt", "\n\n\n")?
+        assert merge_paths(["/all-empty.txt"])? == "\n\n\n"
+        write_text("/trailing-empty.txt", "a\n\n")?
+        assert merge_paths(["/trailing-empty.txt"])? == "a\n\n"
+    }
+}
+
+test "final unterminated lines are returned and newline terminated" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/no-final-nl.txt", "a\nb")?
+        assert merge_paths(["/no-final-nl.txt"])? == "a\nb\n"
+        write_text("/single.txt", "a")?
+        assert merge_paths(["/single.txt"])? == "a\n"
+    }
+}
+
+test "CRLF is normalized and only one trailing CR is stripped" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/crlf.txt", "x\r\ny\r\n")?
+        assert merge_paths(["/crlf.txt"])? == "x\ny\n"
+        write_text("/double-cr.txt", "a\r\r\nb\r\n")?
+        assert merge_paths(["/double-cr.txt"])? == "a\r\nb\n"
+    }
+}
+
+test "empty inputs contribute no lines" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/empty.txt", "")?
+        write_text("/normal.txt", "b1\nb2\n")?
+        assert merge_paths(["/empty.txt", "/normal.txt"])? == "b1\nb2\n"
+        write_text("/empty-a.txt", "")?
+        write_text("/empty-b.txt", "")?
+        assert merge_paths(["/empty-a.txt", "/empty-b.txt"])? == ""
+    }
+}
+
+test "two files retain every line and per-file order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/a.txt", "A1\n\nA2\n")?
+        write_text("/b.txt", "B1\nB2\n")?
+        assert merge_paths(["/a.txt", "/b.txt"])? == "A1\nB1\n\nA2\nB2\n"
+    }
+}
+
+test "merge: file without trailing newline" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/a.txt", "a")?
+        write_text("/b.txt", "b\n")?
+        assert merge_paths(["/a.txt", "/b.txt"])? == "a\nb\n"
+    }
+}
+
+test "merge: CRLF inputs produce LF-only output" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/a.txt", "a\r\nb\r\n")?
+        write_text("/b.txt", "c\r\n")?
+        assert merge_paths(["/a.txt", "/b.txt"])? == "a\nb\nc\n"
+    }
+}
+
+test "proportional distribution for 90 and 10 lines" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/a.txt", numbered("A", 10))?
+        write_text("/b.txt", numbered("B", 90))?
+        let output: str = merge_paths(["/a.txt", "/b.txt"])?
+        assert output.len() == 380
+        let lines: Vec<str> = output.lines()
+        assert lines.len() == 100
+        assert ordered_numeric_lines(output, 'A', 10)?
+        assert ordered_numeric_lines(output, 'B', 90)?
+        assert buckets_proportional(output, ["A", "B"], [10, 90], 10, 2.0)
+    }
+}
+
+test "proportional distribution across three files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/a.txt", numbered("A", 3))?
+        write_text("/b.txt", numbered("B", 5))?
+        write_text("/c.txt", numbered("C", 10))?
+        let output: str = merge_paths(["/a.txt", "/b.txt", "/c.txt"])?
+        let lines: Vec<str> = output.lines()
+        assert lines.len() == 18
+        assert ordered_numeric_lines(output, 'A', 3)?
+        assert ordered_numeric_lines(output, 'B', 5)?
+        assert ordered_numeric_lines(output, 'C', 10)?
+        assert buckets_proportional(output, ["A", "B", "C"], [3, 5, 10], 10, 2.0)
+    }
+}
+
+test "extreme size ratio retains the large file order" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        write_text("/a.txt", numbered("A", 1))?
+        write_text("/b.txt", numbered("B", 1000))?
+        let output: str = merge_paths(["/a.txt", "/b.txt"])?
+        let lines: Vec<str> = output.lines()
+        assert lines.len() == 1001
+        assert ordered_numeric_lines(output, 'A', 1)?
+        assert ordered_numeric_lines(output, 'B', 1000)?
+        assert buckets_proportional(output, ["A", "B"], [1, 1000], 10, 2.0)
+    }
+}
+
+test "lines longer than the default buffer are preserved" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let long: std.bytes.Bytes = std.bytes.Bytes.with_capacity(5001)
+        for _ in 0..5000u64 { long.push_byte('x') }
+        long.push_byte('\n')
+        std.sys.Fs.write("/long.txt", std.bytes.Bytes.into_vec(move long))?
+        write_text("/other.txt", "y\n")?
+        let output: Vec<u8> = merge_paths_bytes(["/long.txt", "/other.txt"])?
+        assert output.len() == 5003
+        assert output[5000] == '\n' && output[5001] == 'y' && output[5002] == '\n'
+        let x_count: u64 = 0
+        for byte in output {
+            if byte == 'x' { x_count += 1 }
+        }
+        assert x_count == 5000
+    }
+}
+
+test "raw non UTF-8 bytes survive line reading and merging" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.write("/raw.txt", [0xFFu8, 0xFEu8, '\n', 0x80u8])?
+        let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+        defer close_files(move files)
+        files.push_linear(open_text("/raw.txt")?)
+        merge_with_sink(mut files)?
+        let output: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert output.len() == 5
+        assert output[0] == 0xFFu8 && output[1] == 0xFEu8
+        assert output[2] == '\n' && output[3] == 0x80u8 && output[4] == '\n'
+    }
+}
+
+test "raw non UTF-8 paths are preserved" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        let path: std.path.OsPath = std.path.OsPath.from_bytes(b"/raw-\xff.txt")
+        std.sys.Fs.write_os(path, [0xFFu8, '\n'])?
+        let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+        defer close_files(move files)
+        files.push_linear(SourceFile.open_os(path)?)
+        merge_with_sink(mut files)?
+        let output: Vec<u8> = std.sys.Stdio.Capture.stdout_bytes()
+        assert output.len() == 2
+        assert output[0] == 0xFFu8 && output[1] == '\n'
+    }
+}
+
+test "missing files and directories are rejected" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/dir")?
+        let missing: bool = try {
+            let file = open_text("/missing.txt")?
+            SourceFile.close(move file)
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == std.sys.IoKind.NotFound,
+        }
+        assert missing
+        let directory: bool = try {
+            let file = open_text("/dir")?
+            SourceFile.close(move file)
+            false
+        } catch {
+            std.sys.IoError { kind, .. } => kind == std.sys.IoKind.IsDir,
+        }
+        assert directory
+    }
+}
+
+@budget(max_heap_allocs: 1)
+priv fn count_small_file(fd: std.os.Fd) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    count_lines_fd(fd)?
+}
+
+test "counting reuses its buffer instead of allocating per line" {
+    provide { std.sys.MemFs } {
+        write_text("/many.txt", numbered("x", 100))?
+        let fd: std.os.Fd = std.sys.Fs.open("/many.txt", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        assert count_small_file(fd)? == 100
+
+        let long: std.bytes.Bytes = std.bytes.Bytes.with_capacity(10000)
+        for _ in 0..10000u64 { long.push_byte('x') }
+        std.sys.Fs.write("/long.txt", std.bytes.Bytes.into_vec(move long))?
+        let long_fd: std.os.Fd = std.sys.Fs.open("/long.txt", std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move long_fd)
+        assert count_small_file(long_fd)? == 1
+    }
+}
+
+test "ratio comparison remains exact when products exceed u64" {
+    assert !progress_less(std.u64.MAX, std.u64.MAX, 1, std.u64.MAX)
+    assert progress_less(1, std.u64.MAX, std.u64.MAX, std.u64.MAX)
+}
+
+test "stdout failures are propagated" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        write_text("/a.txt", "a\n")?
+        let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+        defer close_files(move files)
+        files.push_linear(open_text("/a.txt")?)
+        let failed: bool = try {
+            merge_with_sink(mut files)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.io.TooLong { .. } => false,
+            MergeError.Usage | MergeError.UnexpectedEndOfStream | MergeError.NoCandidateFound { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "stdout write failures after long lines are propagated" {
+    provide { std.sys.MemFs, std.sys.Stdio.BrokenPipe } {
+        let long: std.bytes.Bytes = std.bytes.Bytes.with_capacity(70001)
+        for _ in 0..70000u64 { long.push_byte('x') }
+        long.push_byte('\n')
+        std.sys.Fs.write("/long.txt", std.bytes.Bytes.into_vec(move long))?
+        let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+        defer close_files(move files)
+        files.push_linear(open_text("/long.txt")?)
+        let failed: bool = try {
+            merge_with_sink(mut files)?
+            false
+        } catch {
+            std.sys.IoError { .. } => true,
+            std.io.TooLong { .. } => false,
+            MergeError.Usage | MergeError.UnexpectedEndOfStream | MergeError.NoCandidateFound { .. } => false,
+        }
+        assert failed
+    }
+}
+
+test "usage is written to stderr" {
+    provide { std.sys.Stdio.Capture } {
+        print_usage("merger")?
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: merger <file1> [file2] ...\n"
+    }
+}
+
+test "host filesystem integration" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("merger")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let a: str = td.join("a.txt")?
+        let b: str = td.join("b.txt")?
+        std.sys.write_text(a, "a\n")?
+        std.sys.write_text(b, "b\n")?
+        assert merge_paths([a, b])? == "a\nb\n"
+    }
+}
+
+test "run merges arguments and emits informational logs" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, StdoutMergeSink } {
+        write_text("/a.txt", "a\n")?
+        std.sys.Env.Test.push_arg("/a.txt")
+        assert run_or_report() == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "a\n"
+        assert std.sys.Stdio.Capture.stderr_text()? == "info: Found 1 lines in /a.txt\n"
+    }
+}
+
+test "run without arguments reports usage and status" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, StdoutMergeSink } {
+        assert run_or_report() == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "Usage: merger <file1> [file2] ...\n"
+    }
+}
+
+test "run reports missing input without a generic blood failure" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, StdoutMergeSink } {
+        std.sys.Env.Test.push_arg("/missing.txt")
+        assert run_or_report() == 1
+        let error: str = std.sys.Stdio.Capture.stderr_text()?
+        assert error.contains("merger: /missing.txt:")
+        assert !error.contains("blood failure")
+    }
+}

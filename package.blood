@@ -1,0 +1,5 @@
+Package {
+    name: "merger"
+    version: "0.1.0"
+    entry: "merger.main"
+}

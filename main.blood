@@ -1,0 +1,292 @@
+namespace merger
+
+// The input files are streamed twice: once to count their lines and once to
+// merge them. FdLineReader owns each descriptor and preserves arbitrary bytes,
+// including lines that are not valid UTF-8.
+pub linear struct SourceFile {
+    priv name: std.path.OsPath,
+    pub total_lines: u64,
+    pub current_line: u64,
+    priv reader: std.io.FdLineReader,
+}
+
+@derive(Copy, std.Show)
+pub enum MergeError {
+    Usage,
+    UnexpectedEndOfStream,
+    NoCandidateFound { line: u64, total: u64 },
+}
+
+pub service MergeSink {
+    fn write(bytes: [u8]) fails { std.sys.IoError };
+    fn flush() fails { std.sys.IoError };
+}
+
+pub layer StdoutMergeSink: MergeSink needs { std.sys.Stdio } {
+    let writer: std.sync.Shared<std.sync.Mutex<std.io.StdoutWriter>> =
+        std.sync.Shared.new_mutex<std.io.StdoutWriter>(std.io.StdoutWriter.new())
+
+    fn write(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<std.io.StdoutWriter, ()>(writer, |mut out: std.io.StdoutWriter| {
+            out.write_bytes(bytes)?
+        })
+    }
+
+    fn flush() fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex<std.io.StdoutWriter, ()>(writer, |mut out: std.io.StdoutWriter| {
+            out.flush()?
+        })
+    }
+}
+
+priv const COUNT_CHUNK_BYTES: u64 = 4096
+
+// Count lines with positional reads, leaving the descriptor offset at zero for
+// the merge pass. Only LF positions and the final byte are needed, so a fixed
+// reusable chunk is sufficient even for an arbitrarily long line.
+priv fn count_lines_fd(fd: std.os.Fd) -> u64
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let total: u64 = 0
+    let offset: u64 = 0
+    let last: u8 = 0
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(COUNT_CHUNK_BYTES)
+    loop {
+        chunk.clear()
+        let got: u64 = std.sys.Fs.read_at(fd, offset, COUNT_CHUNK_BYTES, mut chunk)?
+        if got == 0 { break }
+        let data: [u8] = chunk.view_range(0, got)
+        for byte in data {
+            if byte == 10 { total += 1 }
+        }
+        last = data[got - 1]
+        offset += got
+        if got < COUNT_CHUNK_BYTES { break }
+    }
+    if offset > 0 && last != 10 { total += 1 }
+    total
+}
+
+pub fn SourceFile.open_os(path: std.path.OsPath) -> SourceFile
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let label: str = path.display_safe()
+    let fd: std.os.Fd = std.sys.Fs.open_os(path, std.sys.OpenHow.ReadNonBlock)?
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail std.sys.IoError.with_path(e, label)
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        let kind: std.sys.IoKind = if st.kind is std.sys.FileKind.Dir {
+            std.sys.IoKind.IsDir
+        } else {
+            std.sys.IoKind.Invalid
+        }
+        std.sys.Fs.close_quiet(move fd)
+        fail std.sys.io(kind, label)
+    }
+
+    // read_at does not move fd's cursor. Once counting succeeds, the same
+    // descriptor is used for the streaming merge pass.
+    let total_lines: u64 = try {
+        count_lines_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    let reader: std.io.FdLineReader = std.io.FdLineReader.new(
+        move fd,
+        label,
+        std.io.Options.bounded(std.u64.MAX),
+    )
+    SourceFile {
+        name: path.clone(),
+        total_lines,
+        current_line: 1,
+        reader,
+    }
+}
+
+pub fn SourceFile.read_next_line(mut file: SourceFile) -> Option<Vec<u8>>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.io.TooLong }
+{
+    file.reader.next_line_bytes()?
+}
+
+pub fn SourceFile.close(move file: SourceFile) needs { std.sys.Fs } {
+    let SourceFile { name, total_lines, current_line, reader } = move file
+    let _ = name
+    let _ = total_lines
+    let _ = current_line
+    std.io.FdLineReader.close_quiet(move reader)
+}
+
+pub fn close_files(move files: Vec<SourceFile>) needs { std.sys.Fs } {
+    for file in move files {
+        SourceFile.close(move file)
+    }
+}
+
+// Compare current/total ratios exactly using 64x64->128 bit products. Blood
+// exposes the product as high and low u64 halves rather than a u128 scalar.
+priv fn progress_less(
+    current: u64,
+    total: u64,
+    other_current: u64,
+    other_total: u64,
+) -> bool {
+    let lhs: std.u64.Wide = std.u64.mul_wide(current, other_total)
+    let rhs: std.u64.Wide = std.u64.mul_wide(other_current, total)
+    if lhs.hi != rhs.hi {
+        lhs.hi < rhs.hi
+    } else {
+        lhs.lo < rhs.lo
+    }
+}
+
+// The first eligible file wins an exact ratio tie, matching the Zig version.
+priv fn select_candidate(files: Vec<SourceFile>) -> Option<u64> {
+    let selected: Option<u64> = .None
+    for i in 0..files.len_linear() {
+        let file = files[i]
+        if file.current_line <= file.total_lines {
+            if selected is .None {
+                selected = .Some(i)
+            } else {
+                let other_index: u64 = selected ?? 0
+                let other = files[other_index]
+                if progress_less(
+                    file.current_line,
+                    file.total_lines,
+                    other.current_line,
+                    other.total_lines,
+                ) {
+                    selected = .Some(i)
+                }
+            }
+        }
+    }
+    selected
+}
+
+pub fn merge_files(mut files: Vec<SourceFile>) 
+    needs { std.sys.Fs, MergeSink }
+    fails { std.sys.IoError, std.io.TooLong, MergeError }
+{
+    let total_lines: u64 = 0
+    for file in files.view_linear() {
+        total_lines += file.total_lines
+    }
+
+    // Propagate a final flush failure on success, while preserving an earlier
+    // read/write failure during unwinding.
+    defer MergeSink.flush()?
+
+    let i: u64 = 0
+    while i < total_lines {
+        match select_candidate(files) {
+            .Some(index) => {
+                match SourceFile.read_next_line(mut files[index])? {
+                    .Some(line) => {
+                        MergeSink.write(line)?
+                        MergeSink.write("\n")?
+                        files[index].current_line += 1
+                    },
+                    .None => fail MergeError.UnexpectedEndOfStream,
+                }
+            },
+            .None => fail MergeError.NoCandidateFound { line: i + 1, total: total_lines },
+        }
+        i += 1
+    }
+}
+
+priv fn log_found(path: std.path.OsPath, total: u64) needs { std.sys.Stdio } {
+    let message: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path.len() + 32)
+    message.push_str("info: Found ")
+    message.push_u64(total)
+    message.push_str(" lines in ")
+    message.push_bytes(path.view_of())
+    message.push_byte('\n')
+    // Logging is best-effort, like the Zig logger; it must not replace a
+    // successful merge with a stderr failure.
+    let _ = (try std.sys.Stdio.write_err_bytes(message.view_of())).ok()
+}
+
+priv fn program_name() -> str needs { std.sys.Env } {
+    let .Some(name) = std.os.argv0_bytes() else { return "merger" }
+    std.text.from_utf8_lossy(name.view_of())
+}
+
+priv fn print_usage(program: str) 
+    needs { std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    std.sys.Stdio.write_err_bytes("Usage: $program <file1> [file2] ...\n")?
+}
+
+priv fn run() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MergeSink }
+    fails { std.sys.IoError, std.io.TooLong, MergeError }
+{
+    let paths: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if paths.is_empty() {
+        print_usage(program_name())?
+        fail MergeError.Usage
+    }
+
+    let files: Vec<SourceFile> = Vec.new_linear<SourceFile>()
+    defer close_files(move files)
+    for raw in move paths {
+        let path: std.path.OsPath = std.path.OsPath.from_owned_bytes(move raw)
+        let file: SourceFile = SourceFile.open_os(path)?
+        files.push_linear(file)
+        let index: u64 = files.len_linear() - 1
+        log_found(files[index].name, files[index].total_lines)
+    }
+    merge_files(mut files)?
+    0u8
+}
+
+priv fn run_or_report() -> u8
+    needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, MergeSink }
+{
+    try { run()? } catch {
+        MergeError.Usage => 1u8,
+        MergeError.UnexpectedEndOfStream => {
+            std.sys.Stdio.eprintln("merger: input ended before its counted line count")
+            1u8
+        },
+        MergeError.NoCandidateFound { line, total } => {
+            std.sys.Stdio.eprintln("merger: failed to find candidate for line ${line} out of total lines ${total}")
+            1u8
+        },
+        std.io.TooLong { max } => {
+            std.sys.Stdio.eprintln("merger: line exceeds ${max} bytes")
+            1u8
+        },
+        std.sys.IoError { kind, path } => {
+            if path.len == 0 {
+                std.sys.Stdio.eprintln("merger: ${kind.message()}")
+            } else {
+                std.sys.Stdio.eprintln("merger: $path: ${kind.message()}")
+            }
+            1u8
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, StdoutMergeSink } {
+        run_or_report()
+    }
+}
