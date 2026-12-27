@@ -175,6 +175,18 @@ test "merge works with an in-memory sink" {
     }
 }
 
+priv layer FailReadAtFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(
+        _fd: std.os.Fd,
+        _at: u64,
+        _len: u64,
+        mut _into: std.bytes.Bytes,
+    ) -> u64 fails { std.sys.IoError } {
+        fail std.sys.io(std.sys.IoKind.Invalid, "")
+    }
+    ..
+}
+
 priv layer ReplaceOnFirstReadFs: std.sys.Fs needs { std.sys.Fs } {
     let opened: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
     let replaced: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
@@ -543,6 +555,17 @@ test "run reports missing input without a generic blood failure" {
         assert run_or_report() == 1
         let error: str = std.sys.Stdio.Capture.stderr_text()?
         assert error.contains("merger: /missing.txt:")
+        assert !error.contains("blood failure")
+    }
+}
+
+test "counting read failures include the input path" {
+    provide { std.sys.Env.Test, std.sys.MemFs, FailReadAtFs, std.sys.Stdio.Capture, StdoutMergeSink } {
+        write_text("/read-failure.txt", "a\n")?
+        std.sys.Env.Test.push_arg("/read-failure.txt")
+        assert run_or_report() == 1
+        let error: str = std.sys.Stdio.Capture.stderr_text()?
+        assert error.contains("merger: /read-failure.txt:")
         assert !error.contains("blood failure")
     }
 }

@@ -2,7 +2,7 @@
 
 A Blood port of the small Zig `merger` tool. It merges one or more text files in a proportional weighted way, distributing lines evenly throughout the output while retaining the original order within each file.
 
-For example, merging a 90-line file with a 10-line file produces approximately 90% of the output from the larger file and 10% from the smaller file.
+For example, merging a 90-line file with a 10-line file retains all 100 lines from both files. Only the ordering is weighted: lines are interleaved throughout the output at approximately a 9:1 ratio, while each file’s original order is preserved. No input lines are discarded.
 
 ## How it works
 

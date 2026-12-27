@@ -99,7 +99,7 @@ pub fn SourceFile.open_os(path: std.path.OsPath) -> SourceFile
     } catch {
         e => {
             std.sys.Fs.close_quiet(move fd)
-            fail e
+            fail std.sys.IoError.with_path(e, label)
         },
     }
     let reader: std.io.FdLineReader = std.io.FdLineReader.new(
